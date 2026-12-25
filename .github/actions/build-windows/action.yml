@@ -33,6 +33,7 @@ runs:
         workspaces: "./src-tauri -> target"
         key: windows-x64-fork
         cache-bin: false
+        cache-on-failure: true
 
     - name: Install Vulkan SDK
       uses: humbletim/install-vulkan-sdk@v1.2
@@ -58,10 +59,10 @@ runs:
       shell: bash
       run: bun run build
 
-    - name: Rust unit tests
+    - name: Rust unit tests (release profile, so dependencies are reused by the build)
       shell: bash
       working-directory: src-tauri
-      run: cargo test --lib --features tauri/custom-protocol
+      run: cargo test --lib --release --features tauri/custom-protocol
 
     - name: Build handy.exe (release)
       shell: bash
@@ -81,10 +82,31 @@ runs:
         New-Item -ItemType Directory -Path (Join-Path $stage "Data") -Force | Out-Null
         Set-Content -Path (Join-Path $stage "portable") -Value "Handy Portable Mode" -NoNewline -Encoding ascii
         $exe = Join-Path $stage "handy.exe"
-        & $exe --list-devices
-        if ($LASTEXITCODE -ne 0) { throw "handy.exe --list-devices failed" }
-        & $exe --help | Select-Object -First 5
-        if ($LASTEXITCODE -ne 0) { throw "handy.exe --help failed" }
+        # The release binary is a GUI-subsystem app: "& $exe" does not wait for
+        # it and leaves $LASTEXITCODE unset, so launch it with Start-Process -Wait.
+        function Invoke-Handy {
+          param([string]$Label, [string[]]$Arguments)
+          $out = Join-Path $env:RUNNER_TEMP "$Label.out.txt"
+          $err = Join-Path $env:RUNNER_TEMP "$Label.err.txt"
+          $proc = Start-Process -FilePath $exe -ArgumentList $Arguments -Wait -PassThru -NoNewWindow `
+            -RedirectStandardOutput $out -RedirectStandardError $err
+          $stdout = if (Test-Path $out) { Get-Content $out -Raw } else { "" }
+          $stderr = if (Test-Path $err) { Get-Content $err -Raw } else { "" }
+          $stdout | Write-Host
+          if ($stderr) { $stderr | Write-Host }
+          if ($proc.ExitCode -ne 0) {
+            throw "handy.exe $($Arguments -join ' ') failed with exit code $($proc.ExitCode)"
+          }
+          return [string]$stdout
+        }
+        $devices = Invoke-Handy "devices" @("--list-devices")
+        if ($devices -notmatch "transcribe-cpp compute devices:") {
+          throw "handy.exe --list-devices did not print the compute device list"
+        }
+        $help = Invoke-Handy "help" @("--help")
+        if ($help -notmatch "Usage: handy") {
+          throw "handy.exe --help did not print usage"
+        }
 
     - name: Upload handy.exe
       if: ${{ inputs.upload-artifact == 'true' }}
