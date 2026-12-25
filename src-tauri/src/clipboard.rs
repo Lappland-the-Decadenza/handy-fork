@@ -927,8 +927,12 @@ fn paste_as_configured(
     let paste_delay_ms = settings.paste_delay_ms;
     let paste_delay_after_ms = settings.paste_delay_after_ms;
 
-    // Append trailing space if setting is enabled
-    let text = if settings.append_trailing_space {
+    // Append trailing space if setting is enabled, unless the text already
+    // ends with whitespace (no doubled space after e.g. an inserted newline).
+    let text = if settings.append_trailing_space
+        && !text.is_empty()
+        && !text.ends_with(char::is_whitespace)
+    {
         format!("{} ", text)
     } else {
         text
