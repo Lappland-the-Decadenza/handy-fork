@@ -1,0 +1,224 @@
+name: Sync upstream
+
+# Checks the latest Handy release once a day. When upstream has a new version,
+# merges it into the fork, builds and tests on Windows, and - only if everything
+# is green - pushes main and publishes handy.exe as a GitHub release.
+#
+# When the merge conflicts or the build/tests fail, nothing is pushed: an issue
+# is opened and assigned to the repository owner (GitHub sends the notification).
+# That issue also carries a marker where an optional AI repair hook can be
+# attached later (see FORK.md).
+
+on:
+  schedule:
+    - cron: "23 3 * * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Upstream release tag to sync (e.g. v0.11.0). Empty = latest upstream release."
+        required: false
+        default: ""
+      publish:
+        description: "Push the merge and publish a GitHub release when green."
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: cjpais/Handy
+
+jobs:
+  detect:
+    runs-on: ubuntu-latest
+    outputs:
+      needed: ${{ steps.resolve.outputs.needed }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+      publish: ${{ steps.resolve.outputs.publish }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Resolve target upstream tag
+        id: resolve
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          current="$(jq -r .version src-tauri/tauri.conf.json)"
+          forced=""
+          if [ -n "$INPUT_TAG" ]; then
+            tag="$INPUT_TAG"
+            forced="1"
+          else
+            tag="$(gh api "repos/$UPSTREAM_REPO/releases/latest" --jq .tag_name)"
+          fi
+          if [ -z "$tag" ] || [ "$tag" = "null" ]; then
+            echo "::error::Could not resolve the latest upstream release tag"
+            exit 1
+          fi
+          version="${tag#v}"
+          needed="false"
+          if [ -n "$forced" ] || [ "$version" != "$current" ]; then
+            needed="true"
+          fi
+          if [ "$EVENT_NAME" = "schedule" ]; then
+            publish="true"
+          else
+            publish="${INPUT_PUBLISH:-true}"
+          fi
+          {
+            echo "tag=$tag"
+            echo "version=$version"
+            echo "needed=$needed"
+            echo "publish=$publish"
+          } >> "$GITHUB_OUTPUT"
+          echo "current fork version: $current; target tag: $tag; needed: $needed; publish: $publish"
+
+  sync:
+    needs: detect
+    if: needs.detect.outputs.needed == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 150
+    permissions:
+      contents: write
+    env:
+      UPSTREAM_TAG: ${{ needs.detect.outputs.tag }}
+      SHOULD_PUBLISH: ${{ needs.detect.outputs.publish }}
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v5
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Merge upstream tag into fork
+        shell: pwsh
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          $upstreamTag = "upstream-$env:UPSTREAM_TAG"
+          git fetch --no-tags "https://github.com/$env:UPSTREAM_REPO.git" "+refs/tags/$env:UPSTREAM_TAG:refs/tags/$upstreamTag"
+          if ($LASTEXITCODE -ne 0) { throw "Could not fetch upstream tag $env:UPSTREAM_TAG" }
+          git merge --no-ff --no-edit -m "Merge upstream $env:UPSTREAM_TAG into fork" $upstreamTag
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::error::Merge conflict while merging upstream $env:UPSTREAM_TAG into the fork"
+            git diff --name-only --diff-filter=U
+            git merge --abort
+            exit 1
+          }
+          git log -1 --stat
+
+      - name: Build and test (Windows x64)
+        uses: ./.github/actions/build-windows
+
+      - name: Prepare release files
+        shell: pwsh
+        run: |
+          $exe = "src-tauri/target/release/handy.exe"
+          $sha = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
+          "$sha  handy.exe" | Set-Content -Path handy.exe.sha256 -Encoding ascii
+          $version = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $info = @(
+            "upstream_tag=$env:UPSTREAM_TAG"
+            "version=$version"
+            "commit=$(git rev-parse HEAD)"
+            "run=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          ) -join "`n"
+          $info | Set-Content BUILD_INFO.txt -Encoding utf8
+          "FORK_VERSION=$version" >> $env:GITHUB_ENV
+          "FORK_TAG=v$version-fork.${{ github.run_number }}" >> $env:GITHUB_ENV
+          Get-Content BUILD_INFO.txt
+          Get-Content handy.exe.sha256
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: handy-windows-x64-${{ github.run_number }}
+          path: |
+            src-tauri/target/release/handy.exe
+            handy.exe.sha256
+            BUILD_INFO.txt
+          retention-days: 14
+
+      - name: Publish merge and release
+        if: env.SHOULD_PUBLISH == 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git push origin "HEAD:main"
+          if ($LASTEXITCODE -ne 0) { throw "git push failed (main moved or is protected)" }
+          git push origin "refs/tags/upstream-$env:UPSTREAM_TAG"
+          if ($LASTEXITCODE -ne 0) { throw "Could not push the upstream tag" }
+          $notes = @(
+            "Automated fork build of upstream $env:UPSTREAM_TAG merged into this fork."
+            ""
+            "- Upstream release: https://github.com/$env:UPSTREAM_REPO/releases/tag/$env:UPSTREAM_TAG"
+            "- Commit: $(git rev-parse HEAD)"
+            "- Verified in CI: cargo test --lib, release build and handy.exe --list-devices smoke test on windows-latest."
+            ""
+            "Asset: handy.exe (Windows x64). It replaces the executable inside the existing portable install; handy.exe.sha256 has the checksum."
+            ""
+            "Not covered by CI: live microphone dictation, global hotkeys, focus return, tray and GPU selection. Do a short dictation check after installing."
+          ) -join "`n"
+          $notes | Set-Content release-notes.md -Encoding utf8
+          gh release create $env:FORK_TAG src-tauri/target/release/handy.exe handy.exe.sha256 BUILD_INFO.txt --title "Handy $env:FORK_VERSION fork build #${{ github.run_number }}" --notes-file release-notes.md
+
+  notify-failure:
+    needs: [detect, sync]
+    if: failure()
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      UPSTREAM_TAG: ${{ needs.detect.outputs.tag }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Create or update failure issue
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${UPSTREAM_TAG:-unknown}"
+          title="Fork sync failed for upstream $tag"
+          gh label create sync-failed --color D93F0B --description "Automatic upstream sync failed" 2>/dev/null || true
+          gh issue list --state open --label sync-failed --limit 100 --json number,title > issues.json
+          existing="$(jq -r --arg t "$title" '.[] | select(.title == $t) | .number' issues.json | head -n 1)"
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --body "Still failing on this run: $RUN_URL"
+          else
+            body="$(cat <<EOF
+          The automatic upstream sync failed for **upstream $tag**.
+
+          Workflow run and logs: $RUN_URL
+
+          What happens now:
+          - Nothing was pushed to main; the fork keeps its previous working state.
+          - Open the run log to see the merge conflict or the failing build/test step.
+          - Fix it locally, or hand this issue to your AI coding agent. Any fix should arrive as a PR so CI (.github/workflows/ci.yml) runs before merging.
+
+          <!-- handy-fork-ai-hook: optional AI triage/repair attaches here. Not enabled yet; see FORK.md. -->
+          EOF
+          )"
+            gh issue create --title "$title" --body "$body" --assignee "${{ github.repository_owner }}" --label sync-failed
+          fi
+
+      # --- Optional AI repair hook (deliberately not enabled) -----------------
+      # Leave this job as the single place where an AI repair step can be added:
+      # give the model the failed run URL/logs (and, if desired, assign the issue
+      # to Copilot cloud agent or call an LLM API with a repository secret).
+      # Any AI-produced fix must come back as a pull request so the CI workflow
+      # (.github/workflows/ci.yml) builds and tests it before it can be merged.

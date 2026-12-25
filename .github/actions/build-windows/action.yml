@@ -1,0 +1,95 @@
+name: Build and test (Windows x64)
+description: Build the frontend, run the Rust unit tests, build release handy.exe and smoke-test it headlessly.
+
+inputs:
+  upload-artifact:
+    description: Upload handy.exe as a workflow artifact.
+    required: false
+    default: "false"
+  artifact-name:
+    description: Artifact name used when upload-artifact is true.
+    required: false
+    default: "handy-windows-x64"
+
+runs:
+  using: composite
+  steps:
+    - name: Enable long paths (Windows)
+      shell: pwsh
+      run: |
+        New-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem" `
+          -Name "LongPathsEnabled" -Value 1 -PropertyType DWORD -Force | Out-Null
+        git config --system core.longpaths true
+
+    - name: Setup Bun
+      uses: oven-sh/setup-bun@v2
+
+    - name: Setup Rust
+      uses: dtolnay/rust-toolchain@stable
+
+    - name: Rust cache
+      uses: swatinem/rust-cache@v2
+      with:
+        workspaces: "./src-tauri -> target"
+        key: windows-x64-fork
+        cache-bin: false
+
+    - name: Install Vulkan SDK
+      uses: humbletim/install-vulkan-sdk@v1.2
+      with:
+        version: 1.4.309.0
+        cache: true
+
+    - name: Install SPIRV-Headers for the transcribe-cpp Vulkan build
+      shell: pwsh
+      run: |
+        vcpkg install spirv-headers:x64-windows
+        if ($LASTEXITCODE -ne 0) { throw "vcpkg install spirv-headers failed" }
+        $prefix = "$env:VCPKG_INSTALLATION_ROOT/installed/x64-windows" -replace '\\', '/'
+        $combined = if ($env:CMAKE_PREFIX_PATH) { "$prefix;$env:CMAKE_PREFIX_PATH" } else { $prefix }
+        Add-Content $env:GITHUB_ENV "CMAKE_PREFIX_PATH=$combined"
+        Write-Host "CMAKE_PREFIX_PATH=$combined"
+
+    - name: Install frontend dependencies
+      shell: bash
+      run: bun install
+
+    - name: Build frontend
+      shell: bash
+      run: bun run build
+
+    - name: Rust unit tests
+      shell: bash
+      working-directory: src-tauri
+      run: cargo test --lib --features tauri/custom-protocol
+
+    - name: Build handy.exe (release)
+      shell: bash
+      working-directory: src-tauri
+      run: cargo build --release --features tauri/custom-protocol
+
+    - name: Smoke test handy.exe (headless)
+      shell: pwsh
+      run: |
+        $stage = Join-Path $env:RUNNER_TEMP "handy-smoke"
+        New-Item -ItemType Directory -Path $stage -Force | Out-Null
+        Copy-Item "src-tauri/target/release/handy.exe" (Join-Path $stage "handy.exe")
+        Copy-Item "src-tauri/transcribe-libs/*.dll" $stage
+        if (Test-Path "src-tauri/resources") {
+          Copy-Item "src-tauri/resources" (Join-Path $stage "resources") -Recurse
+        }
+        New-Item -ItemType Directory -Path (Join-Path $stage "Data") -Force | Out-Null
+        Set-Content -Path (Join-Path $stage "portable") -Value "Handy Portable Mode" -NoNewline -Encoding ascii
+        $exe = Join-Path $stage "handy.exe"
+        & $exe --list-devices
+        if ($LASTEXITCODE -ne 0) { throw "handy.exe --list-devices failed" }
+        & $exe --help | Select-Object -First 5
+        if ($LASTEXITCODE -ne 0) { throw "handy.exe --help failed" }
+
+    - name: Upload handy.exe
+      if: ${{ inputs.upload-artifact == 'true' }}
+      uses: actions/upload-artifact@v7
+      with:
+        name: ${{ inputs.artifact-name }}
+        path: src-tauri/target/release/handy.exe
+        retention-days: 7
