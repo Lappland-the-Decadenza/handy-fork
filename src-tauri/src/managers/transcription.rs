@@ -5,8 +5,7 @@ use crate::audio_toolkit::{
 };
 use crate::chinese_script::{chinese_variety_for_text, convert_chinese_script};
 use crate::engine_supervisor::{
-    CancelMark, DeviceInfo, DeviceSelector, EngineError, EngineSupervisor, LoadSpec, LoadedInfo,
-    Unloading,
+    CancelMark, DeviceInfo, EngineError, EngineSupervisor, LoadedInfo, Unloading,
 };
 use crate::language_detection::speech::speech_head;
 use crate::language_detection::{
@@ -593,42 +592,26 @@ impl TranscriptionManager {
             *current_model = None;
         }
 
-        // The backend is chosen at load time. With an explicit
-        // `device_index` (the --device-index flag) hard-select that
-        // registered device; otherwise re-read the persisted
-        // accelerator preference (so an accelerator change marked for
-        // reload takes effect here). The worker resolves the selector
-        // to a device handle, and rejects an index that isn't a
-        // loadable device (a host without GPU access lists none).
-        let (backend, device) = match device_index {
-            Some(index) => (Backend::Auto, DeviceSelector::Index(index)),
-            None => {
-                let settings = get_settings(&self.app_handle);
-                let accelerator = settings.transcribe_accelerator;
-                match resolve_gpu_device(accelerator, settings.transcribe_gpu_device.as_deref()) {
-                    // Backend::Auto accepts an exact GPU device.
-                    Some(key) => (Backend::Auto, DeviceSelector::Key(key)),
-                    // Without a valid exact device, backend selection
-                    // handles the retired generic GPU state and host
-                    // CPU guard.
-                    None => (select_transcribe_backend(accelerator), DeviceSelector::Auto),
-                }
+        // Fork: adaptive device selection; see `fork/adaptive_device.rs`.
+        // The persisted accelerator preference is resolved there and kept as
+        // the final fallback when adaptive selection is enabled.
+        let crate::fork::adaptive_device::Loaded {
+            backend,
+            device,
+            info,
+        } = match crate::fork::adaptive_device::load_for_settings(
+            &self.engine,
+            &model_path,
+            &self.app_handle,
+            device_index,
+        ) {
+            Ok(loaded) => loaded,
+            Err(error_msg) => {
+                emit_loading_failed(&error_msg);
+                return Err(anyhow::anyhow!(error_msg));
             }
         };
         let requested_device = format!("{:?}", device);
-        let info = self
-            .engine
-            .load(LoadSpec {
-                path: model_path.clone(),
-                backend,
-                device,
-            })
-            .map_err(|e| {
-                // The worker's error already says it failed to load.
-                let error_msg = e.to_string();
-                emit_loading_failed(&error_msg);
-                anyhow::anyhow!(error_msg)
-            })?;
         // Reconcile the registry's advertised capabilities with the
         // loaded model's real ones (GGUF metadata) so badges/gating
         // reflect runtime truth, not the pre-download probe. The
@@ -1898,7 +1881,7 @@ pub fn describe_compute_devices(tm: &TranscriptionManager) -> Result<Vec<String>
 /// exact device; without a valid exact device it has the retired generic GPU
 /// state's new Auto semantics. An emulated x64 process on Windows ARM64 forces
 /// strict CPU for every setting.
-fn select_transcribe_backend(setting: TranscribeAcceleratorSetting) -> Backend {
+pub(crate) fn select_transcribe_backend(setting: TranscribeAcceleratorSetting) -> Backend {
     select_transcribe_backend_for_host(setting, transcribe_gpu_disabled_for_host())
 }
 
@@ -1917,7 +1900,7 @@ fn select_transcribe_backend_for_host(
 /// settings store a key based on the backend's stable `device_id` (falling
 /// back to name for backends such as Metal that do not report one). The
 /// worker falls back to automatic selection if that device is gone.
-fn resolve_gpu_device(
+pub(crate) fn resolve_gpu_device(
     setting: TranscribeAcceleratorSetting,
     gpu_device: Option<&str>,
 ) -> Option<String> {
