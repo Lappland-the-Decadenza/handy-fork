@@ -517,6 +517,8 @@ impl ShortcutAction for TranscribeAction {
     fn start(&self, app: &AppHandle, binding_id: &str, _shortcut_str: &str) {
         let start_time = Instant::now();
         debug!("TranscribeAction::start called for binding: {}", binding_id);
+        // Fork: remember the window being dictated into (see fork/pending_paste).
+        crate::fork::pending_paste::capture_target();
 
         // Load model in the background
         let tm = app.state::<Arc<TranscriptionManager>>();
@@ -913,7 +915,22 @@ impl ShortcutAction for TranscribeAction {
                                         // UI while this paste ran.
                                         let owns_ui =
                                             || RECORDING_SESSION.load(Ordering::SeqCst) == session;
-                                        let (outcome, notice) =
+                                        // Fork: give focus back to the window that
+                                        // was active when dictation started, and
+                                        // never type into an unknown window.
+                                        let pending_text = final_text.clone();
+                                        let skip_paste =
+                                            crate::fork::pending_paste::restore_target_before_paste(
+                                            );
+                                        let (outcome, notice) = if skip_paste {
+                                            (
+                                                TranscriptionOutcome::Failed,
+                                                Some(Notice::new(
+                                                    NoticeCode::PasteFailed,
+                                                    NoticeSource::Dictation,
+                                                )),
+                                            )
+                                        } else {
                                             match utils::paste(final_text, ah_clone.clone()) {
                                                 Ok(utils::PasteOutcome::Pasted) => {
                                                     debug!(
@@ -952,7 +969,14 @@ impl ShortcutAction for TranscribeAction {
                                                         )),
                                                     )
                                                 }
-                                            };
+                                            }
+                                        };
+                                        // Fork: anything that did not reach the
+                                        // target field goes to the pending buffer
+                                        // instead of being lost.
+                                        if !matches!(outcome, TranscriptionOutcome::Typed) {
+                                            crate::fork::pending_paste::save(&pending_text);
+                                        }
                                         match (owns_ui(), notice) {
                                             (true, Some(notice)) => {
                                                 notices::raise(&ah_clone, notice)
@@ -1106,6 +1130,10 @@ pub static ACTION_MAP: Lazy<HashMap<String, Arc<dyn ShortcutAction>>> = Lazy::ne
     map.insert(
         "test".to_string(),
         Arc::new(TestAction) as Arc<dyn ShortcutAction>,
+    );
+    map.insert(
+        "paste_pending".to_string(),
+        crate::fork::pending_paste::action(),
     );
     map
 });

@@ -6,3 +6,4 @@
 //! directory.
 
 pub mod adaptive_device;
+pub mod pending_paste;

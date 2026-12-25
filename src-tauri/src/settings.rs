@@ -1007,6 +1007,9 @@ pub fn get_default_settings() -> AppSettings {
             current_binding: "escape".to_string(),
         },
     );
+    // Fork: inserts the last transcript that could not be pasted, from a
+    // separate internal buffer (see fork/pending_paste.rs).
+    bindings.extend(std::iter::once(crate::fork::pending_paste::binding()));
 
     AppSettings {
         settings_schema_version: default_settings_schema_version(),
