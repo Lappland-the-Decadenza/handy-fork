@@ -21,6 +21,14 @@ Runtime settings that matter for the portable installation live in the local
 `selected_language: ru`, bindings `transcribe: insert`, `cancel: escape`,
 `paste_pending: ctrl+insert`.
 
+Autostart (Windows): the installed app is started at logon by a shortcut in the
+user's Startup folder (`Handy.lnk`), which runs
+`wscript.exe //nologo "D:\Apps\Handy\start-handy.vbs"`. The launcher sets
+`HANDY_ADAPTIVE_DEVICE=1` and `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--force_low_power_gpu`
+and starts `handy.exe --start-hidden`. Handy's own `autostart_enabled` setting
+stays `false` on purpose: the built-in autostart would launch `handy.exe`
+directly, without the two environment variables.
+
 ## Why the diff is small
 
 `git log --oneline upstream-v0.10.3..main` shows one commit per feature. Against
