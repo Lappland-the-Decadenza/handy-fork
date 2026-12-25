@@ -7,3 +7,5 @@
 
 pub mod adaptive_device;
 pub mod pending_paste;
+#[cfg(target_os = "windows")]
+pub mod win_input;

@@ -267,12 +267,25 @@ pub fn send_paste_shift_insert(enigo: &mut Enigo, hold_ms: u64) -> Result<(), St
     Ok(())
 }
 
-/// Pastes text directly using the enigo text method.
-/// This tries to use system input methods if possible, otherwise simulates keystrokes one by one.
+/// Pastes text directly into the focused control.
+/// On Windows the fork types the text with batched Unicode SendInput events
+/// (fork/win_input.rs); elsewhere this uses enigo (system input methods if
+/// possible, otherwise one synthetic keystroke per character).
 pub fn paste_text_direct(enigo: &mut Enigo, text: &str) -> Result<(), String> {
-    enigo
-        .text(text)
-        .map_err(|e| format!("Failed to send text directly: {}", e))?;
+    // Fork: on Windows, type the text as batched Unicode SendInput events
+    // instead of enigo's keystroke-per-character path (fork/win_input.rs).
+    #[cfg(target_os = "windows")]
+    {
+        let _ = enigo;
+        return crate::fork::win_input::send_text_unicode(text);
+    }
 
-    Ok(())
+    #[cfg(not(target_os = "windows"))]
+    {
+        enigo
+            .text(text)
+            .map_err(|e| format!("Failed to send text directly: {}", e))?;
+
+        Ok(())
+    }
 }
