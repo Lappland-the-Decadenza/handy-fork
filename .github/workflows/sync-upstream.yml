@@ -107,8 +107,8 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          $upstreamTag = "upstream-$env:UPSTREAM_TAG"
-          git fetch --no-tags "https://github.com/$env:UPSTREAM_REPO.git" "+refs/tags/$env:UPSTREAM_TAG:refs/tags/$upstreamTag"
+          $upstreamTag = "upstream-$($env:UPSTREAM_TAG)"
+          git fetch --no-tags "https://github.com/$($env:UPSTREAM_REPO).git" "+refs/tags/$($env:UPSTREAM_TAG):refs/tags/$upstreamTag"
           if ($LASTEXITCODE -ne 0) { throw "Could not fetch upstream tag $env:UPSTREAM_TAG" }
           git merge --no-ff --no-edit -m "Merge upstream $env:UPSTREAM_TAG into fork" $upstreamTag
           if ($LASTEXITCODE -ne 0) {
